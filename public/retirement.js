@@ -84,7 +84,8 @@ calculateSP500(2005, 1000, 100)
 const request = await fetch('JSON_Data/SP500Monthly.json')
 const rawValues = await request.json()
 let values = rawValues.map(entry => ({ x: new Date(entry.date), y: entry.value }))
-values.splice(-1044) // this removes the data points we never want to display
+// only display from Feb 1958 on (mid-January cutoff so timezone shifts can't drop or add a month)
+values = values.filter(entry => entry.x >= new Date(1958, 0, 15))
 let temp = []
 temp.push({ ...values[0], growth: 0 })
 for (let i = 1; i < values.length - 1; i++) {

@@ -13,7 +13,7 @@ const path = require('path');
 
 async function getHomeAff() {
     try {
-        let response = await fetch('https://www.atlantafed.org/-/media/documents/research/housing-and-policy/hoam/HOAM_US_Affordability_Index.xlsx')
+        let response = await fetch('https://www.atlantafed.org/-/media/Project/Atlanta/FRBA/Documents/research-and-data/data/hoam/HOAM_US_Affordability_Index.xlsx')
         if (!response.ok) throw new Error('Something went wrong fetching the Atlanta Fed Data')
         const arrayBuffer = await response.arrayBuffer()
         const buffer = Buffer.from(arrayBuffer)
@@ -40,18 +40,71 @@ async function getStLouisApiData(series_id, path) {
     }
 }
 
-async function fetchStandardAndPoors() {
+// Annual S&P 500 total returns (dividends included), 1928 to last full year.
+// Source: Aswath Damodaran (NYU Stern), updated each January.
+// Writes [{ year: 2025, totalReturn: "17.72" }, ...] newest first.
+async function getSP500AnnualReturns() {
     try {
-        const url = 'https://www.slickcharts.com/sp500/returns/history.json'
-        const response = await fetch(url)
-        if (!response.ok) throw new Error('Something went wrong fetching the S&P500 data')
-        const data = await response.json()
+        const response = await fetch('https://pages.stern.nyu.edu/~adamodar/pc/datasets/histretSP.xls')
+        if (!response.ok) throw new Error(`Damodaran returned ${response.status}`)
+        const workbook = XLSX.read(Buffer.from(await response.arrayBuffer()), { type: 'buffer' })
+        const sheet = workbook.Sheets['Returns by year']
+        if (!sheet) throw new Error('"Returns by year" sheet not found')
+        const rows = XLSX.utils.sheet_to_json(sheet, { header: 1, raw: true })
+
+        // find the header row and column by name rather than position, in case columns shift
+        const headerIndex = rows.findIndex(row => row[0] === 'Year')
+        const returnCol = rows[headerIndex]?.findIndex(cell => typeof cell === 'string' && cell.startsWith('S&P 500'))
+        if (headerIndex === -1 || returnCol === -1) throw new Error('S&P 500 return column not found')
+
+        const data = rows.slice(headerIndex + 1)
+            .filter(row => Number.isInteger(row[0]) && row[0] > 1900 && typeof row[returnCol] === 'number')
+            .map(row => ({ year: row[0], totalReturn: (row[returnCol] * 100).toFixed(2) }))
+            .reverse()
+        if (data.length < 50) throw new Error(`only parsed ${data.length} years`)
         fs.writeFileSync('./public/JSON_Data/SP500.json', JSON.stringify(data))
-    } catch (error) {
-        console.log(error.message)
+    } catch (err) {
+        console.log('Error fetching annual S&P500 returns (Damodaran):', err.cause?.code || err.message)
     }
+}
 
+// Monthly S&P 500 index level, Dec 1927 to now: the average of each month's daily closes,
+// plus the latest close as the newest entry. Source: Yahoo Finance daily ^GSPC.
+// (interval=1mo only goes back to 1985, so monthly averages are built from daily data.)
+// Writes [{ date, value }, ...] newest first.
+async function getSP500Monthly() {
+    try {
+        const now = Math.floor(Date.now() / 1000)
+        const url = `https://query1.finance.yahoo.com/v8/finance/chart/%5EGSPC?interval=1d&period1=-1400000000&period2=${now}`
+        const response = await fetch(url)
+        if (!response.ok) throw new Error(`Yahoo returned ${response.status}`)
+        const result = (await response.json()).chart?.result?.[0]
+        const timestamps = result?.timestamp
+        const closes = result?.indicators?.quote?.[0]?.close
+        if (!timestamps || !closes) throw new Error('unexpected response shape')
 
+        const months = new Map() // 'YYYY-M' -> { year, month, sum, count }
+        let latest
+        timestamps.forEach((ts, i) => {
+            const close = closes[i]
+            if (close == null) return
+            const d = new Date(ts * 1000)
+            const year = d.getUTCFullYear(), month = d.getUTCMonth()
+            const key = `${year}-${month}`
+            if (!months.has(key)) months.set(key, { year, month, sum: 0, count: 0 })
+            months.get(key).sum += close
+            months.get(key).count++
+            latest = { date: new Date(year, month, d.getUTCDate()), value: Number(close.toFixed(2)) }
+        })
+
+        const monthly = [...months.values()]
+            .map(m => ({ date: new Date(m.year, m.month, 1), value: Number((m.sum / m.count).toFixed(2)) }))
+            .reverse()
+        if (monthly.length < 1000) throw new Error(`only parsed ${monthly.length} months`)
+        fs.writeFileSync('./public/JSON_Data/SP500Monthly.json', JSON.stringify([latest, ...monthly]))
+    } catch (err) {
+        console.log('Error fetching monthly S&P500 data (Yahoo):', err.cause?.code || err.message)
+    }
 }
 
 function refreshFiles() {
@@ -62,8 +115,8 @@ function refreshFiles() {
     getStLouisApiData('RIFLPBCIANM60NM', './public/JSON_Data/autoRates.json')
     getStLouisApiData('TERMCBCCALLNS', './public/JSON_Data/creditCardRates.json')
     getStLouisApiData('MORTGAGE30US', './public/JSON_Data/mortgageRates.json')
-    fetchStandardAndPoors()
-    getHistoricSP500Data()
+    getSP500AnnualReturns()
+    getSP500Monthly()
     console.log('Data updated')
 }
 
@@ -81,25 +134,3 @@ app.listen(8080, () => {
 })
 
 
-async function getHistoricSP500Data() {
-    const response = await fetch('https://www.multpl.com/s-p-500-historical-prices/table/by-month')
-    const dom = await response.text()
-    let lines = dom.split('\n')
-    lines = lines.filter(line => (line.includes('<td>') && line.includes('</td>')) || (line.includes('.') && !Number.isNaN(Number(line.replace(',', '')))))
-
-    const values = lines.map(line => {
-        if (line.includes('<td>') && line.includes('</td>')) {
-            return new Date(line.replace('<td>', '').replace('</td>', ''))
-        } else if (line.includes('.') && !Number.isNaN(Number(line.replace(',', '')))) {
-            return Number(line.replace(',', ''))
-        }
-    })
-    const objects = []
-    for (let i = 0; i < values.length - 2; i += 2) {
-        objects.push({ date: values[i], value: values[i + 1] })
-    }
-    fs.writeFileSync('./public/JSON_Data/SP500Monthly.json', JSON.stringify(objects))
-
-    // console.log(objects)
-    // console.log(values.slice(0, 30))
-}    
